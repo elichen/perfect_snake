@@ -3,6 +3,9 @@ __pycache__/
 *.pyc
 *.pyo
 experiments/
+experiments_tx/
 *.pt
 *.pth
+*.so
+*.dylib
 resources
