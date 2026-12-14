@@ -252,6 +252,18 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Decision-focused repair capture: push last-K branching (popcount>=2) predecessors for free & trap pools",
     )
+    p.add_argument(
+        "--repair-min-pool-size",
+        type=int,
+        default=0,
+        help="Minimum distinct states required in a repair pool before sampling (prevents 1-state starvation poisoning, e.g. 32)",
+    )
+    p.add_argument(
+        "--repair-late-weight",
+        type=float,
+        default=0.0,
+        help="Mixture weight for Band 8/9 (30%/70%) trap sampling vs uniform bands (0.0=uniform, e.g. 0.5)",
+    )
     # Dedicated natural opening lanes & targeted opening step penalty (training-only)
     p.add_argument("--opening-lanes", type=int, default=0, help="Dedicated natural length-3 opening lanes (default 0)")
     p.add_argument("--opening-target-score", type=int, default=10, help="Artificial cutoff score for opening lanes")
@@ -839,6 +851,8 @@ def main() -> None:
         repair_nearmiss_margin=args.repair_nearmiss_margin,
         repair_max_steps=args.repair_max_steps,
         repair_choice_mode=args.repair_choice_mode,
+        repair_min_pool_size=args.repair_min_pool_size,
+        repair_late_weight=args.repair_late_weight,
         opening_lanes=args.opening_lanes,
         opening_target_score=args.opening_target_score,
         opening_max_steps=args.opening_max_steps,
@@ -885,6 +899,7 @@ def main() -> None:
     buf_truncs = torch.zeros((T, E), dtype=torch.float32, device=dev) if repair_active else None
     buf_trunc_vals = torch.zeros((T, E), dtype=torch.float32, device=dev) if repair_active else None
     prev_repair_stats = env.get_repair_stats() if args.repair_lanes > 0 else None
+    prev_trap_band_draws = [0] * 10
     prev_opening_stats = env.get_opening_stats() if args.opening_lanes > 0 else None
     cfpi_mgr = None
     if args.cfpi:
@@ -1466,6 +1481,12 @@ def main() -> None:
                     "greedy_fatal_100k": round(100000.0 * d_fat / float(d_chk), 2),
                     "rep_surv": round(d_srv / float(max(1, d_seg)), 4) if d_seg > 0 else 0.0,
                 }
+                tb_counts, tb_draws = env.get_trap_band_stats()
+                d_tb = [tb_draws[b] - prev_trap_band_draws[b] for b in range(10)]
+                tot_tb = sum(d_tb)
+                repair_diag["trap_band_counts"] = tb_counts
+                repair_diag["trap_b89_draw_frac"] = round((d_tb[8] + d_tb[9]) / float(max(1, tot_tb)), 4) if tot_tb > 0 else 0.0
+                prev_trap_band_draws = tb_draws
                 prev_repair_stats = cur_rs
             if args.opening_lanes > 0:
                 cur_os = env.get_opening_stats()

@@ -186,6 +186,16 @@ def _compile_or_load_lib() -> ctypes.CDLL:
     lib.vec_set_repair_choice_mode.argtypes = [ctypes.c_void_p, ctypes.c_int]
     lib.vec_set_repair_choice_mode.restype = None
 
+    lib.vec_set_repair_sampling.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_float]
+    lib.vec_set_repair_sampling.restype = None
+
+    lib.vec_get_trap_band_stats.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_uint64),
+    ]
+    lib.vec_get_trap_band_stats.restype = None
+
     lib.vec_enable_opening_lanes.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int]
     lib.vec_enable_opening_lanes.restype = ctypes.c_int
 
@@ -356,6 +366,8 @@ class FastSnakeVecEnv:
         repair_nearmiss_margin: float = 0.0,
         repair_max_steps: int = 128,
         repair_choice_mode: bool = False,
+        repair_min_pool_size: int = 0,
+        repair_late_weight: float = 0.0,
         opening_lanes: int = 0,
         opening_target_score: int = 10,
         opening_max_steps: int = 256,
@@ -419,6 +431,10 @@ class FastSnakeVecEnv:
                 raise RuntimeError(f"vec_enable_repair_buffer failed with rc={rc}")
             if self.repair_choice_mode:
                 self.lib.vec_set_repair_choice_mode(self._handle, 1)
+            if int(repair_min_pool_size) > 0 or float(repair_late_weight) > 0.0:
+                self.lib.vec_set_repair_sampling(
+                    self._handle, int(repair_min_pool_size), float(repair_late_weight)
+                )
 
         self.opening_lanes = int(opening_lanes)
         self.opening_target_score = int(opening_target_score)
@@ -643,6 +659,16 @@ class FastSnakeVecEnv:
             self.raw_heads.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
         )
         return self.raw_heads.copy()
+
+    def get_trap_band_stats(self) -> tuple[list[int], list[int]]:
+        c_buf = np.zeros((10,), dtype=np.uint64)
+        d_buf = np.zeros((10,), dtype=np.uint64)
+        self.lib.vec_get_trap_band_stats(
+            self._handle,
+            c_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)),
+            d_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)),
+        )
+        return [int(x) for x in c_buf], [int(x) for x in d_buf]
 
     def snapshot_state_bytes(self, env_idx: int) -> np.ndarray:
         nbytes = int(self.lib.vec_state_bytes())

@@ -157,6 +157,9 @@ typedef struct {
     int num_repair_stall;
     int repair_max_steps;
     int repair_choice_mode; /* 0=legacy fixed trap offsets + fatal-only free; 1=last-K branching decisions */
+    int repair_min_pool_size; /* minimum distinct states required before sampling a pool (prevents 1-state starvation) */
+    float repair_late_weight; /* 0.0=uniform bands; e.g. 0.5=50% uniform + 50% (30% Band 8 / 70% Band 9) for trap_pool */
+    uint64_t trap_band_draws[REPAIR_FILL_BANDS];
     int hist_len; /* 128 default; 512 when CFPI capture enabled */
     float nearmiss_margin;
     /* Optional training-only CFPI capture queue (allocated by vec_enable_cfpi_capture) */
@@ -1171,17 +1174,45 @@ static inline int pool_total_count(const StatePool *p) {
     return tot;
 }
 
-static inline int pool_sample(const StatePool *p, Rng *rng, SnakeState *out) {
+static inline int pool_sample_ex(
+    const StatePool *p,
+    Rng *rng,
+    int min_pool_size,
+    float late_weight,
+    SnakeState *out,
+    int *band_out
+) {
+    if (!p) return 0;
+    if (min_pool_size > 0 && pool_total_count(p) < min_pool_size) return 0;
     int non_empty[REPAIR_FILL_BANDS];
     int nb = 0;
     for (int b = 0; b < REPAIR_FILL_BANDS; b++) {
         if (p->count[b] > 0) non_empty[nb++] = b;
     }
     if (nb == 0) return 0;
-    int band = non_empty[rng_randint(rng, (uint32_t)nb)];
+    int band = -1;
+    if (late_weight > 0.0f && rng_uniform(rng) < (double)late_weight) {
+        int has8 = (p->count[8] > 0);
+        int has9 = (p->count[9] > 0);
+        if (has8 && has9) {
+            band = (rng_uniform(rng) < 0.30) ? 8 : 9;
+        } else if (has9) {
+            band = 9;
+        } else if (has8) {
+            band = 8;
+        }
+    }
+    if (band < 0) {
+        band = non_empty[rng_randint(rng, (uint32_t)nb)];
+    }
     int idx = (int)rng_randint(rng, (uint32_t)p->count[band]);
     *out = p->slots[band][idx];
+    if (band_out) *band_out = band;
     return 1;
+}
+
+static inline int pool_sample(const StatePool *p, Rng *rng, SnakeState *out) {
+    return pool_sample_ex(p, rng, 0, 0.0f, out, NULL);
 }
 
 int vec_state_bytes(void) {
@@ -1288,6 +1319,22 @@ void vec_get_opening_stats(VecSnake *v, uint64_t *out4) {
 
 void vec_set_repair_choice_mode(VecSnake *v, int mode) {
     if (v) v->repair_choice_mode = mode ? 1 : 0;
+}
+
+void vec_set_repair_sampling(VecSnake *v, int min_pool_size, float late_weight) {
+    if (!v) return;
+    v->repair_min_pool_size = (min_pool_size > 0) ? min_pool_size : 0;
+    if (late_weight < 0.0f) late_weight = 0.0f;
+    if (late_weight > 1.0f) late_weight = 1.0f;
+    v->repair_late_weight = late_weight;
+}
+
+void vec_get_trap_band_stats(const VecSnake *v, uint64_t *counts_out10, uint64_t *draws_out10) {
+    if (!v) return;
+    for (int b = 0; b < REPAIR_FILL_BANDS; b++) {
+        if (counts_out10) counts_out10[b] = v->trap_pool ? (uint64_t)v->trap_pool->count[b] : 0ULL;
+        if (draws_out10) draws_out10[b] = v->trap_band_draws[b];
+    }
 }
 
 int vec_enable_cfpi_capture(VecSnake *v, int cap) {
@@ -2110,8 +2157,10 @@ void vec_step_repair(
             SnakeState snap;
             int got = 0;
             uint8_t got_origin = 0;
+            int got_band = -1;
             for (int k = 0; k < n_ord; k++) {
-                if (pool_sample(order[k], &lane_rng, &snap)) {
+                float lw = (origins[k] == 2) ? v->repair_late_weight : 0.0f;
+                if (pool_sample_ex(order[k], &lane_rng, v->repair_min_pool_size, lw, &snap, &got_band)) {
                     got = 1;
                     got_origin = origins[k];
                     break;
@@ -2123,7 +2172,10 @@ void vec_step_repair(
                 v->repair_active[i] = 1;
                 v->repair_origin[i] = got_origin;
                 if (got_origin == 1 || got_origin == 4) v->draws_free++;
-                else if (got_origin == 2) v->draws_trap++;
+                else if (got_origin == 2) {
+                    v->draws_trap++;
+                    if (got_band >= 0 && got_band < REPAIR_FILL_BANDS) v->trap_band_draws[got_band]++;
+                }
                 else if (got_origin == 3) v->draws_stall++;
             } else {
                 s->rng = lane_rng;

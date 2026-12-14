@@ -26,7 +26,10 @@ if str(_REPO_ROOT) not in sys.path:
 
 from snake_env import SnakeEnv  # noqa: E402
 from transformer_snake.eval_transformer import load_policy_checkpoint  # noqa: E402
-from transformer_snake.fast_env import extract_compact_obs_from_snake_env  # noqa: E402
+from transformer_snake.fast_env import (  # noqa: E402
+    extract_compact_obs_from_snake_env,
+    extract_compact_obs_v2_from_snake_env,
+)
 from transformer_snake.model import SnakeTransformerPolicy, TransformerConfig  # noqa: E402
 
 
@@ -47,9 +50,14 @@ def export_policy_to_bin(
     for name, param in policy.named_parameters():
         if name.startswith("value_fc") or name.startswith("flood_head") or name.startswith("aux_tail_head"):
             continue
-        arr = param.detach().cpu().float().numpy()
-        # Keep LayerNorm & biases in fp32 if small? Keeping all in requested dtype is simplest;
-        # actually keep 1D params (biases, LN weights: ~2.7k floats = 10 KB) in float32 for precision!
+        if name == "input_proj_v2_extra":
+            # Fused into input_proj.weight (D, 11) below
+            continue
+        if name == "input_proj.weight" and policy.input_proj_v2_extra is not None:
+            arr = policy.get_input_proj_weight().detach().cpu().float().numpy()
+        else:
+            arr = param.detach().cpu().float().numpy()
+        # Keep 1D params (biases, LN weights: ~2.7k floats = 10 KB) in float32 for precision!
         t_dtype = "float32" if (arr.ndim == 1 or dtype == "float32") else "float16"
         arr_out = np.ascontiguousarray(arr.astype(np.float32 if t_dtype == "float32" else np.float16))
         raw = arr_out.tobytes()
@@ -97,6 +105,7 @@ def export_parity_fixtures(policy: SnakeTransformerPolicy, out_json: Path, n_cas
     cases = []
     rng = np.random.default_rng(2026)
 
+    obs_v2 = policy.cfg.obs_version >= 2
     for i in range(n_cases):
         env = SnakeEnv(
             n=policy.board_size,
@@ -105,35 +114,49 @@ def export_parity_fixtures(policy: SnakeTransformerPolicy, out_json: Path, n_cas
             head_centered=False,
         )
         env.reset(seed=9000 + i)
-        # Take a few valid random steps
-        for _ in range(i * 3):
+        # Take a few valid random steps (including non-zero steps_since_food!)
+        for _ in range(i * 5 + 3):
             act = int(rng.integers(0, 3))
             _, _, term, trunc, _ = env.step(act)
             if term or trunc:
                 env.reset(seed=9100 + i)
                 break
 
-        b_np, h_idx, length, _ = extract_compact_obs_from_snake_env(env, flipped=False, include_flood=False)
-        b_t = torch.from_numpy(b_np).unsqueeze(0)
-        h_t = torch.tensor([h_idx], dtype=torch.int64)
-        l_t = torch.tensor([length], dtype=torch.int16)
-
-        logits, _, _, head_attns = policy(b_t, h_t, l_t, return_flood=False, return_head_attn=True)
+        if obs_v2:
+            b_np, h_idx, length, stall_frac, _ = extract_compact_obs_v2_from_snake_env(env, flipped=False, include_flood=False)
+            b_t = torch.from_numpy(b_np).unsqueeze(0)
+            h_t = torch.tensor([h_idx], dtype=torch.int64)
+            l_t = torch.tensor([length], dtype=torch.int16)
+            sf_t = torch.tensor([stall_frac], dtype=torch.float32)
+            logits, _, _, head_attns = policy(b_t, h_t, l_t, return_flood=False, return_head_attn=True, stall_frac=sf_t)
+        else:
+            b_np, h_idx, length, _ = extract_compact_obs_from_snake_env(env, flipped=False, include_flood=False)
+            stall_frac = 0.0
+            b_t = torch.from_numpy(b_np).unsqueeze(0)
+            h_t = torch.tensor([h_idx], dtype=torch.int64)
+            l_t = torch.tensor([length], dtype=torch.int16)
+            logits, _, _, head_attns = policy(b_t, h_t, l_t, return_flood=False, return_head_attn=True)
         logits_list = [float(x) for x in logits[0].tolist()]
         last_attn = [[round(float(v), 6) for v in row] for row in head_attns[-1][0].tolist()]
 
-        cases.append({
+        case = {
             "case_id": i,
             "snake": [[int(r), int(c)] for (r, c) in env.snake],
             "direction": int(env.direction),
             "food": [int(env.food_pos[0]), int(env.food_pos[1])],
-            "board_u8": [int(x) for x in b_np.tolist()],
+            "steps_since_food": int(env.steps_since_food),
+            "stall_frac": float(stall_frac),
             "head_idx": int(h_idx),
             "length": int(length),
             "logits": logits_list,
             "argmax": int(np.argmax(logits_list)),
             "last_layer_head_attn": last_attn,
-        })
+        }
+        if obs_v2:
+            case["board_i16"] = [int(x) for x in b_np.tolist()]
+        else:
+            case["board_u8"] = [int(x) for x in b_np.tolist()]
+        cases.append(case)
 
     out_json.parent.mkdir(parents=True, exist_ok=True)
     out_json.write_text(json.dumps({"model_config": policy.cfg.to_dict(), "cases": cases}) + "\n")
